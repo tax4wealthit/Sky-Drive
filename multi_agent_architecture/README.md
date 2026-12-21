@@ -79,6 +79,19 @@ You should see the following window on the right:
 
 ![website](../assets/website_multiagent.png)
 
+## 5.🎙️ (Optional) Voice commands
+
+Add `--voice` to let the participant speak high-level commands such as "autopilot off", "cruise at forty", "left blinker" or "stop". Recognition runs offline with Vosk by default.
+
+```
+pip install vosk sounddevice
+python manual_control_with_websocket.py --voice
+# or, without a microphone, type commands in the terminal:
+python manual_control_with_websocket.py --voice --voice-backend text
+```
+
+See [voice_control/README.md](voice_control/README.md) for the full command list and options.
+
 ## 🔥Example of Multi-agent Architecture
 
 |                                                    Multi-agent Architecture                                                    |                                              Human-in-the-loop Example based on VR                                              |

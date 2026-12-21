@@ -16,3 +16,6 @@ pygame>=2.0.0
 keyboard>=0.13.5
 python-socketio>=5.0.0
 
+# Optional: voice commands (manual_control_with_websocket.py --voice)
+# vosk>=0.3.45
+# sounddevice>=0.4.6

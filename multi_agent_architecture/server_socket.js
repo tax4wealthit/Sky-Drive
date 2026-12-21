@@ -35,6 +35,7 @@ const EVENTS = {
   CARLA_DATA: 'carla-data',
   SENSOR_IMAGE: 'sensor-image',
   RADAR_DATA: 'radar-data',
+  VOICE_COMMAND: 'voice-command',
 
   CLIENT_DISCONNECTED: 'client-disconnected',
 };
@@ -191,6 +192,16 @@ function register_carla_handlers(io, socket) {
     const { id, frame, radar_info } = data;
     logger.info(`Radar from ${socket.id}: frame=${frame}`);
     io.emit(EVENTS.RADAR_DATA, { id, frame, radar_info });
+  });
+
+  // voice-command: a participant's spoken command (see voice_control/)
+  socket.on(EVENTS.VOICE_COMMAND, (data) => {
+    if (!data || typeof data !== 'object' || typeof data.intent !== 'string') {
+      logger.warn(`Invalid VOICE_COMMAND payload from ${socket.id}`);
+      return;
+    }
+    logger.info(`Voice from ${socket.id}: ${data.intent}${data.value != null ? ' ' + data.value : ''}`);
+    io.emit(EVENTS.VOICE_COMMAND, data);
   });
 }
 
