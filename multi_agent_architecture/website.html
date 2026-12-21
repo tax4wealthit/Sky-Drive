@@ -92,6 +92,7 @@
             SENSOR_IMAGE: 'sensor-image',
             RADAR_DATA: 'radar-data',
             CARLA_DATA: 'carla-data',
+            VOICE_COMMAND: 'voice-command',
             CLIENT_DISCONNECTED: 'client-disconnected'
         },
         client_types: {
@@ -229,12 +230,26 @@
               `
             : '';
 
+        // Last voice command spoken by this participant (see voice_control/)
+        const voice_html = data.voice
+            ? `<div>Last voice command: <b>${escape_html(data.voice.intent.replace(/_/g, ' '))}${data.voice.value != null ? ' ' + Number(data.voice.value) : ''}</b>
+                 (&ldquo;${escape_html(data.voice.text || '')}&rdquo;, ${new Date(data.voice.timestamp * 1000).toLocaleTimeString()})</div>`
+            : '';
+
         text_container.innerHTML = `
             <div class="client-header" style="color: ${data.color};">Client ID: ${id}</div>
             ${position_html}
             ${speed_html}
+            ${voice_html}
             ${radar_html}
         `;
+    }
+
+    /** Escape text before putting it into innerHTML. */
+    function escape_html(text) {
+        return String(text).replace(/[&<>"']/g, (c) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        })[c]);
     }
 
     // =========================
@@ -347,6 +362,17 @@
 
         update_clients_display();
         draw_vehicles();
+    });
+
+    socket.on(CONSTANTS.events.VOICE_COMMAND, (data) => {
+        const { id, intent } = data || {};
+        if (id == null || typeof intent !== 'string') return;
+
+        if (!clients_state[id]) {
+            clients_state[id] = { color: get_random_color() };
+        }
+        clients_state[id].voice = data;
+        update_clients_display();
     });
 
     socket.on(CONSTANTS.events.CLIENT_DISCONNECTED, (id) => {

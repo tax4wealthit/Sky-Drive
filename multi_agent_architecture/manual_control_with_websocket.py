@@ -29,11 +29,16 @@
 #   4) Camera image pipeline:
 #      - Encodes the current camera frame as JPEG, base64-encodes it, and emits
 #        via 'sensor-image' at a throttled interval to reduce bandwidth.
+#   5) Voice commands (optional, enabled with --voice):
+#      - A background listener (see voice_control/) turns speech into
+#        high-level commands: autopilot, cruise speed, emergency stop, lights,
+#        blinkers, camera, weather, doors and recording.
+#      - Each command is shown on the HUD and emitted via 'voice-command'.
 #
 # Notes:
 #   - Original numeric values, controls, and behavior are preserved.
 #   - Only the added features are annotated with English comments.
-#   - Event names: 'carla-data', 'radar-data', 'sensor-image'.
+#   - Event names: 'carla-data', 'radar-data', 'sensor-image', 'voice-command'.
 #   - The Socket.IO endpoint is set to 'http://192.168.1.1:3000'.
 #
 # ==============================================================================
@@ -78,6 +83,8 @@ Use ARROWS or WASD keys for control.
     CTRL + P     : start replaying last recorded simulation
     CTRL + +     : increments the start time of the replay by 1 second (+SHIFT = 10 seconds)
     CTRL + -     : decrements the start time of the replay by 1 second (+SHIFT = 10 seconds)
+
+    F2           : mute/unmute voice commands (when started with --voice)
 
     F1           : toggle HUD
     H/?          : toggle help
@@ -138,6 +145,7 @@ try:
     from pygame.locals import K_DOWN
     from pygame.locals import K_ESCAPE
     from pygame.locals import K_F1
+    from pygame.locals import K_F2
     from pygame.locals import K_LEFT
     from pygame.locals import K_PERIOD
     from pygame.locals import K_RIGHT
@@ -224,6 +232,33 @@ def send_carla_data(vehicle):
     }
     print("发送数据:", data)
     sio.emit('carla-data', data)
+
+# [NEW] Function: send_voice_command
+def send_voice_command(vehicle, command, applied=True):
+    """Publish a recognized voice command so other agents and the web page
+    can see (and researchers can log) what the participant asked for.
+
+    Payload schema:
+        {
+            "id": <int>,           # actor id of the participant's vehicle/walker
+            "intent": <str>,       # e.g. "autopilot_on", "cruise_set"
+            "value": <int|None>,   # e.g. cruise speed in km/h
+            "text": <str>,         # normalized transcript
+            "timestamp": <float>,  # wall-clock seconds
+            "applied": <bool>      # False if the command did not apply
+        }
+    """
+    try:
+        sio.emit('voice-command', {
+            'id': vehicle.id if vehicle is not None else None,
+            'intent': command.intent.value,
+            'value': command.value,
+            'text': command.text,
+            'timestamp': command.timestamp,
+            'applied': applied,
+        })
+    except Exception as error:  # never let telemetry break driving
+        logging.debug('voice-command emit failed: %s', error)
 
 # The WebSocket code will be integrated within the main loop and relevant classes
 
@@ -458,8 +493,10 @@ class World(object):
 
 class KeyboardControl(object):
     """Class that handles keyboard input."""
-    def __init__(self, world, start_in_autopilot):
+    def __init__(self, world, start_in_autopilot, voice_listener=None):
         self._autopilot_enabled = start_in_autopilot
+        self._voice = voice_listener  # [NEW] optional voice_control.VoiceListener
+        self._voice_brake = False     # [NEW] True while a voice "stop" holds the brakes
         if isinstance(world.player, carla.Vehicle):
             self._control = carla.VehicleControl()
             self._lights = carla.VehicleLightState.NONE
@@ -473,6 +510,8 @@ class KeyboardControl(object):
             raise NotImplementedError("Actor type not supported")
         self._steer_cache = 0.0
         world.hud.notification("Press 'H' or '?' for help.", seconds=4.0)
+        if self._voice is not None:  # [NEW]
+            world.hud.notification("Voice commands on. Say 'help', press F2 to mute.", seconds=6.0)
 
     def parse_events(self, client, world, clock, sync_mode):
         if isinstance(self._control, carla.VehicleControl):
@@ -492,6 +531,9 @@ class KeyboardControl(object):
                         world.restart()
                 elif event.key == K_F1:
                     world.hud.toggle_info()
+                elif event.key == K_F2 and self._voice is not None:  # [NEW] mute voice
+                    muted = self._voice.toggle_pause()
+                    world.hud.notification('Voice commands %s' % ('muted' if muted else 'on'))
                 elif event.key == K_v and pygame.key.get_mods() & KMOD_SHIFT:
                     world.next_map_layer(reverse=True)
                 elif event.key == K_v:
@@ -637,6 +679,13 @@ class KeyboardControl(object):
                     elif event.key == K_x:
                         current_lights ^= carla.VehicleLightState.RightBlinker
 
+        # [NEW] Apply voice commands on the main thread, where CARLA calls are safe.
+        if self._voice is not None:
+            for command in self._voice.get_commands():
+                current_lights = self._apply_voice_command(
+                    command, client, world, sync_mode,
+                    current_lights if isinstance(self._control, carla.VehicleControl) else None)
+
         if not self._autopilot_enabled:
             if isinstance(self._control, carla.VehicleControl):
                 self._parse_vehicle_keys(pygame.key.get_pressed(), clock.get_time())
@@ -685,6 +734,16 @@ class KeyboardControl(object):
         self._control.steer = round(self._steer_cache, 1)
         self._control.hand_brake = keys[K_SPACE]
 
+        # [NEW] A voice "stop" holds full brakes until the driver says "go"
+        # or presses the throttle.
+        if self._voice_brake:
+            if keys[K_UP] or keys[K_w]:
+                self._voice_brake = False
+            else:
+                self._control.throttle = 0.0
+                self._control.brake = 1.0
+                self._control.hand_brake = True
+
     def _parse_walker_keys(self, keys, milliseconds, world):
         self._control.speed = 0.0
         if keys[K_DOWN] or keys[K_s]:
@@ -700,6 +759,133 @@ class KeyboardControl(object):
         self._control.jump = keys[K_SPACE]
         self._rotation.yaw = round(self._rotation.yaw, 1)
         self._control.direction = self._rotation.get_forward_vector()
+
+    # [NEW] Voice command handling ------------------------------------------
+    def _apply_voice_command(self, command, client, world, sync_mode, current_lights):
+        """Apply one voice command. Returns the (possibly updated) light state."""
+        from voice_control import Intent
+        from voice_control.commands import VEHICLE_ONLY_INTENTS
+
+        intent = command.intent
+        is_vehicle = isinstance(self._control, carla.VehicleControl)
+        if intent in VEHICLE_ONLY_INTENTS and not is_vehicle:
+            world.hud.notification("Voice: '%s' needs a vehicle" % command.describe())
+            send_voice_command(world.player, command, applied=False)
+            return current_lights
+
+        lights = carla.VehicleLightState
+        new_lights = current_lights
+        message = command.describe().capitalize()
+
+        if intent is Intent.STOP:
+            self._autopilot_enabled = False
+            world.player.set_autopilot(False)
+            if world.constant_velocity_enabled:
+                world.player.disable_constant_velocity()
+                world.constant_velocity_enabled = False
+            self._voice_brake = True
+            message = 'STOP (say "go" or press throttle to release)'
+        elif intent is Intent.RESUME:
+            self._voice_brake = False
+            message = 'Brakes released'
+        elif intent is Intent.AUTOPILOT_ON:
+            if not sync_mode:
+                print("WARNING: You are currently in asynchronous mode and could "
+                      "experience some issues with the traffic simulation")
+            self._voice_brake = False
+            self._autopilot_enabled = True
+            world.player.set_autopilot(True)
+            message = 'Autopilot On'
+        elif intent is Intent.AUTOPILOT_OFF:
+            self._autopilot_enabled = False
+            world.player.set_autopilot(False)
+            message = 'Autopilot Off'
+        elif intent is Intent.CRUISE_SET:
+            self._voice_brake = False
+            world.player.enable_constant_velocity(carla.Vector3D(command.value / 3.6, 0, 0))
+            world.constant_velocity_enabled = True
+            message = 'Constant velocity %d km/h' % command.value
+        elif intent is Intent.CRUISE_OFF:
+            world.player.disable_constant_velocity()
+            world.constant_velocity_enabled = False
+            message = 'Constant velocity off'
+        elif intent is Intent.GEAR_REVERSE:
+            self._control.gear = -1
+        elif intent is Intent.GEAR_DRIVE:
+            self._control.gear = 1
+        elif intent is Intent.LEFT_BLINKER:
+            new_lights = (current_lights | lights.LeftBlinker) & ~lights.RightBlinker
+        elif intent is Intent.RIGHT_BLINKER:
+            new_lights = (current_lights | lights.RightBlinker) & ~lights.LeftBlinker
+        elif intent is Intent.HAZARDS:
+            new_lights = current_lights | lights.LeftBlinker | lights.RightBlinker
+        elif intent is Intent.BLINKERS_OFF:
+            new_lights = current_lights & ~(lights.LeftBlinker | lights.RightBlinker)
+        elif intent is Intent.LIGHTS_ON:
+            new_lights = current_lights | lights.Position | lights.LowBeam
+        elif intent is Intent.LIGHTS_OFF:
+            new_lights = current_lights & ~(lights.Position | lights.LowBeam | lights.Fog | lights.HighBeam)
+        elif intent is Intent.HIGH_BEAM_ON:
+            new_lights = current_lights | lights.HighBeam
+        elif intent is Intent.HIGH_BEAM_OFF:
+            new_lights = current_lights & ~lights.HighBeam
+        elif intent is Intent.FOG_LIGHTS:
+            new_lights = current_lights ^ lights.Fog
+        elif intent is Intent.INTERIOR_LIGHT:
+            new_lights = current_lights ^ lights.Interior
+        elif intent in (Intent.OPEN_DOORS, Intent.CLOSE_DOORS):
+            try:
+                if intent is Intent.OPEN_DOORS:
+                    world.player.open_door(carla.VehicleDoor.All)
+                else:
+                    world.player.close_door(carla.VehicleDoor.All)
+                world.doors_are_open = intent is Intent.OPEN_DOORS
+            except Exception:
+                pass
+        elif intent is Intent.RESPAWN:
+            self._voice_brake = False
+            if self._autopilot_enabled:
+                world.player.set_autopilot(False)
+                world.restart()
+                world.player.set_autopilot(True)
+            else:
+                world.restart()
+        elif intent is Intent.NEXT_CAMERA:
+            world.camera_manager.toggle_camera()
+        elif intent is Intent.NEXT_SENSOR:
+            world.camera_manager.next_sensor()
+        elif intent is Intent.NEXT_WEATHER:
+            world.next_weather()
+            message = None  # next_weather shows its own notification
+        elif intent is Intent.PREVIOUS_WEATHER:
+            world.next_weather(reverse=True)
+            message = None
+        elif intent is Intent.TOGGLE_RADAR:
+            world.toggle_radar()
+        elif intent is Intent.TOGGLE_INFO:
+            world.hud.toggle_info()
+        elif intent is Intent.TOGGLE_HELP:
+            world.hud.help.toggle()
+        elif intent is Intent.RECORD_START:
+            client.start_recorder("manual_recording.rec")
+            world.recording_enabled = True
+            message = 'Recorder is ON'
+        elif intent is Intent.RECORD_STOP:
+            client.stop_recorder()
+            world.recording_enabled = False
+            message = 'Recorder is OFF'
+
+        # Light changes apply right away under autopilot, where the regular
+        # per-frame light update in parse_events() does not run.
+        if is_vehicle and new_lights != current_lights and self._autopilot_enabled:
+            self._lights = new_lights
+            world.player.set_light_state(carla.VehicleLightState(self._lights))
+
+        if message:
+            world.hud.notification('Voice: %s' % message)
+        logging.info('voice command: %s (%r)', command.describe(), command.text)
+        send_voice_command(world.player, command)
+        return new_lights
 
     @staticmethod
     def _is_quit_shortcut(key):
@@ -1326,11 +1512,40 @@ class CameraManager(object):
 # -- game_loop() ---------------------------------------------------------------
 # ==============================================================================
 
+# [NEW] Voice listener setup
+def start_voice_listener(args):
+    """Start the voice listener requested on the command line, or return None."""
+    if not args.voice:
+        return None
+    from voice_control import VoiceCommandParser, VoiceListener
+    from voice_control.commands import help_lines
+
+    device = args.voice_device
+    if device is not None and device.isdigit():
+        device = int(device)
+    parser = VoiceCommandParser(wake_word=args.voice_wake_word, max_speed_kmh=args.voice_max_speed)
+
+    def on_transcript(text, command):
+        if command is None:
+            print('[voice] heard %r (not a command)' % text)
+
+    listener = VoiceListener(
+        backend=args.voice_backend, parser=parser, model_path=args.voice_model,
+        device=device, log_path=args.voice_log, on_transcript=on_transcript)
+    listener.start()
+    print('Voice commands enabled (backend: %s%s). You can say:' % (
+        args.voice_backend,
+        ', wake word: "%s"' % args.voice_wake_word if args.voice_wake_word else ''))
+    print('\n'.join(help_lines()))
+    return listener
+
+
 def game_loop(args):
     pygame.init()
     pygame.font.init()
     world = None
     original_settings = None
+    voice_listener = None  # [NEW]
 
     try:
         client = carla.Client(args.host, args.port)
@@ -1360,7 +1575,8 @@ def game_loop(args):
 
         hud = HUD(args.width, args.height)
         world = World(sim_world, hud, args)
-        controller = KeyboardControl(world, args.autopilot)
+        voice_listener = start_voice_listener(args)  # [NEW] None unless --voice
+        controller = KeyboardControl(world, args.autopilot, voice_listener)
 
         if args.sync:
             sim_world.tick()
@@ -1379,6 +1595,9 @@ def game_loop(args):
             pygame.display.flip()
 
     finally:
+
+        if voice_listener is not None:  # [NEW]
+            voice_listener.stop()
 
         if original_settings:
             sim_world.apply_settings(original_settings)
@@ -1448,6 +1667,43 @@ def main():
         '--sync',
         action='store_true',
         help='Activate synchronous mode execution')
+    # [NEW] Voice command options
+    argparser.add_argument(
+        '--voice',
+        action='store_true',
+        help='enable voice commands (see voice_control/README.md)')
+    argparser.add_argument(
+        '--voice-backend',
+        choices=['vosk', 'google', 'text'],
+        default='vosk',
+        help='speech-to-text engine: vosk (offline, default), google (online) '
+             'or text (type commands in the terminal)')
+    argparser.add_argument(
+        '--voice-model',
+        metavar='PATH',
+        default=None,
+        help='path to a Vosk model folder (default: download the small English model)')
+    argparser.add_argument(
+        '--voice-device',
+        metavar='DEVICE',
+        default=None,
+        help='microphone index or name (default: system default)')
+    argparser.add_argument(
+        '--voice-wake-word',
+        metavar='WORD',
+        default=None,
+        help='only act on speech that contains this word, e.g. "carla"')
+    argparser.add_argument(
+        '--voice-max-speed',
+        metavar='KMH',
+        default=130,
+        type=int,
+        help='upper limit for spoken cruise speeds in km/h (default: 130)')
+    argparser.add_argument(
+        '--voice-log',
+        metavar='FILE',
+        default=None,
+        help='append every transcript and its command to this CSV file')
     args = argparser.parse_args()
 
     args.width, args.height = [int(x) for x in args.res.split('x')]
